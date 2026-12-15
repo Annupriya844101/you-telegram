@@ -188,7 +188,7 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Server error' });
 });
 
-app.listen(PORT, async () => {
+app.listen(PORT, '0.0.0.0', async () => {
   console.log(`YOU running on http://localhost:${PORT}`);
   try {
     const me = await tg('getMe', {});
