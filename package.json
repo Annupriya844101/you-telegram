@@ -1,14 +1,12 @@
 {
-  "name": "tarang-telegram",
+  "name": "Youmusic",
   "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "YOU music player that stores uploaded songs in a private Telegram group.",
-  "engines": {
-    "node": ">=20.6"
-  },
+  "engines": { "node": ">=20.6" },
   "scripts": {
-    "start": "node server.js"
+    "start": "node --env-file=.env server.js"
   },
   "dependencies": {
     "express": "^4.21.2",
