@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-const { BOT_TOKEN, CHAT_ID, APP_PASSWORD, PORT = 3000 } = process.env;
+const { BOT_TOKEN, CHAT_ID, APP_PASSWORD, PORT = 3000, TELEGRAM_API_ROOT = 'https://api.telegram.org' } = process.env;
 if (!BOT_TOKEN || !CHAT_ID || !APP_PASSWORD) {
   console.error('Set BOT_TOKEN, CHAT_ID and APP_PASSWORD in .env (see .env.example).');
   process.exit(1);
@@ -16,8 +16,9 @@ if (!BOT_TOKEN || !CHAT_ID || !APP_PASSWORD) {
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DB_FILE = path.join(here, 'data', 'library.json');
-const API = `https://api.telegram.org/bot${BOT_TOKEN}`;
-const FILE_API = `https://api.telegram.org/file/bot${BOT_TOKEN}`;
+const STATE_FILE = path.join(here, 'data', 'state.json');
+const API = `${TELEGRAM_API_ROOT}/bot${BOT_TOKEN}`;
+const FILE_API = `${TELEGRAM_API_ROOT}/file/bot${BOT_TOKEN}`;
 const MAX_UPLOAD = 50 * 1024 * 1024; // Telegram Bot API limit for uploads
 
 /* ---------- tiny JSON "database" ---------- */
@@ -80,7 +81,7 @@ function limited(ip) {
 /* ---------- app ---------- */
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '10kb' }));
+app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(here, 'public')));
 
 const upload = multer({ dest: os.tmpdir(), limits: { fileSize: MAX_UPLOAD, files: 1 } });
@@ -91,12 +92,17 @@ app.post('/api/login', (req, res) => {
   const probe = crypto.createHmac('sha256', String(req.body?.password ?? '')).update('tarang-session-v1').digest('hex');
   if (!safeEq(probe, given)) return res.status(401).json({ error: 'Wrong password' });
   const secure = req.secure || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
-  res.setHeader('Set-Cookie', `tarang=${SESSION}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${60 * 60 * 24 * 30}${secure}`);
+  res.setHeader('Set-Cookie', `tarang=${SESSION}; HttpOnly; SameSite=Strict; Path=/${req.body?.remember ? '; Max-Age=' + 60 * 60 * 24 * 30 : ''}${secure}`);
+  res.json({ ok: true });
+});
+
+app.post('/api/logout', (req, res) => {
+  res.setHeader('Set-Cookie', 'tarang=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
   res.json({ ok: true });
 });
 
 app.get('/api/tracks', auth, (req, res) => {
-  res.json(readDb().map(({ id, title, artist, duration, size }) => ({ id, title, artist, duration, size })));
+  res.json(readDb().map(({ id, title, artist, album, duration, size }) => ({ id, title, artist, album: album || '', duration, size })));
 });
 
 const AUDIO_MIME = /^(audio\/mpeg|audio\/mp3|audio\/mp4|audio\/x-m4a|audio\/m4a)$/i;
@@ -109,6 +115,7 @@ app.post('/api/upload', auth, upload.single('file'), async (req, res) => {
     const original = Buffer.from(f.originalname, 'latin1').toString('utf8');
     const title = (req.body.title || original.replace(/\.[^.]+$/, '')).slice(0, 120);
     const artist = (req.body.artist || '').slice(0, 120);
+    const album = (req.body.album || '').slice(0, 120);
     const blob = await fs.openAsBlob(f.path, { type: f.mimetype });
 
     const asAudio = AUDIO_MIME.test(f.mimetype);
@@ -124,6 +131,8 @@ app.post('/api/upload', auth, upload.single('file'), async (req, res) => {
       id: crypto.randomUUID(),
       title,
       artist,
+      album,
+      filename: original,
       file_id: media.file_id,
       message_id: msg.message_id,
       mime: f.mimetype || media.mime_type || 'audio/mpeg',
@@ -134,7 +143,7 @@ app.post('/api/upload', auth, upload.single('file'), async (req, res) => {
     const rows = readDb();
     rows.push(row);
     writeDb(rows);
-    res.json({ id: row.id, title, artist, duration: row.duration, size: row.size });
+    res.json({ id: row.id, title, artist, album, duration: row.duration, size: row.size });
   } catch (e) {
     console.error('upload failed:', e.message);
     res.status(502).json({ error: e.message });
@@ -157,6 +166,11 @@ app.get('/api/stream/:id', auth, async (req, res) => {
       const v = up.headers.get(h);
       if (v) res.setHeader(h, v);
     }
+    if (req.query.dl) {
+      const ext = (path.extname(row.filename || '') || '.mp3').replace(/[^.\w]/g, '');
+      const base = `${row.artist ? row.artist + ' - ' : ''}${row.title}`.replace(/[\\/:*?"<>|\r\n]/g, '_');
+      res.setHeader('Content-Disposition', `attachment; filename="download${ext}"; filename*=UTF-8''${encodeURIComponent(base + ext)}`);
+    }
     res.setHeader('Cache-Control', 'private, max-age=3600');
     await pipeline(Readable.fromWeb(up.body), res);
   } catch (e) {
@@ -166,6 +180,31 @@ app.get('/api/stream/:id', auth, async (req, res) => {
       error: tooBig ? 'Telegram lets bots download files up to 20 MB. See README for the local Bot API option.' : e.message,
     });
   }
+});
+
+app.patch('/api/tracks/:id', auth, (req, res) => {
+  const rows = readDb();
+  const row = rows.find((r) => r.id === req.params.id);
+  if (!row) return res.status(404).json({ error: 'Not found' });
+  const b = req.body || {};
+  if (typeof b.title === 'string' && b.title.trim()) row.title = b.title.trim().slice(0, 120);
+  if (typeof b.artist === 'string') row.artist = b.artist.trim().slice(0, 120);
+  if (typeof b.album === 'string') row.album = b.album.trim().slice(0, 120);
+  writeDb(rows);
+  res.json({ ok: true });
+});
+
+app.get('/api/state', auth, (req, res) => {
+  try { res.json(JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'))); } catch { res.json({}); }
+});
+app.put('/api/state', auth, (req, res) => {
+  const b = req.body;
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return res.status(400).json({ error: 'Bad state' });
+  fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+  const tmp = STATE_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(b));
+  fs.renameSync(tmp, STATE_FILE);
+  res.json({ ok: true });
 });
 
 app.delete('/api/tracks/:id', auth, async (req, res) => {
@@ -188,7 +227,7 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Server error' });
 });
 
-app.listen(PORT, '0.0.0.0', async () => {
+app.listen(PORT, async () => {
   console.log(`YOU running on http://localhost:${PORT}`);
   try {
     const me = await tg('getMe', {});
